@@ -36,7 +36,7 @@ const SHADOW_DUP_META_KEY: StringName = &"spin_blur_shadow_dup"
 ## A rotation axis local to [member target] along which spin blur will occur
 @export var target_rotation_axis: Vector3 = Vector3(1, 0, 0)
 
-## When [code]ture[/code], the rotation axis will not be determined by [member target_rotation_axis].
+## When [code]true[/code], the rotation axis will not be determined by [member target_rotation_axis].
 ## Instead it will be determined by the angular difference of the mesh between frames. This means the
 ## enveloping mesh and the spin blur would align to the current rotation axis of your mesh, regardless
 ## to it's orientation. To compare, the default behavior sticks to target_rotation_axis local to the target
@@ -60,7 +60,7 @@ var _activation_threshold_setter_gate := false
 
 ## Amount of motion blur samples. Higher values result in higher quality and smoothness
 ## at the cost of performance.
-@export_range(1, 32, 1, "or_greater") var sample_count := 8
+@export_range(1, 32, 1, "or_greater") var sample_count := 2
 
 ## Higher values mean grater blur angle for the same rotation speed. At 1.0
 ## the blur would span the rotation step fully, at 0.5, only half the rotation
@@ -71,6 +71,35 @@ var _activation_threshold_setter_gate := false
 ## from [member blur_intensity], i.e. you can have rolling shutter without blur if you want.
 ## Applied in terms of rotation_speed * screen_height_fraction_offset * rolling_shutter_amount.
 @export var rolling_shutter_amount: float = 0.0
+
+@export_subgroup("transparency", "transparency_")
+
+## When [code]true[\code], forces the enveloping mesh to be fully opaque. 
+## This allows increased compatibility with general motion blur post-process effects,
+## as it allows the enveloping mesh to write to the velocity buffer, instead of inheriting the velocity
+## of the background. The downside is that you can only use it with meshes that fully cover the silhouette
+## of the enveloping mesh even when stationary, such as cylindrical geometry or spheres.
+@export var transparency_disabled: bool = false:
+	set(value):
+		if value == transparency_disabled:
+			return
+		
+		transparency_disabled = value
+		
+		_update_transparency_disabled()
+
+## When [code]true[\code], replaces the shader of the enveloping node with a counterpart that uses
+## alpha hash transparency instead. This allows increased compatibility with general motion blur post-process effects,
+## as it allows the enveloping mesh to write to the velocity buffer, instead of inheriting the velocity
+## of the background. The sacrifice is the degraded quality of the transparency of the mesh.
+@export var transparency_alpha_hash: bool = false:
+	set(value):
+		if value == transparency_alpha_hash:
+			return
+		
+		transparency_alpha_hash = value
+		
+		_update_alpha_hash_transparency()
 
 @export_subgroup("lighting", "lighting_")
 
@@ -165,6 +194,8 @@ var _enveloping_node: MeshInstance3D
 
 var _past_global_transform: Transform3D
 
+var _past_enveloping_node_global_basis: Basis
+
 var _debug_material: ShaderMaterial
 
 var _rotation_vector_cache: Vector3
@@ -231,7 +262,11 @@ func _ready() -> void:
 	_update_viewport_texture()
 	_update_depth_texture()
 	_update_enveloping_mesh()
+	_update_alpha_hash_transparency()
+	_update_transparency_disabled()
 	_update_enabled()
+	
+	_past_enveloping_node_global_basis = _enveloping_node.global_basis
 	
 	if !Engine.is_editor_hint():
 		if lighting_capture_on_ready:
@@ -517,6 +552,14 @@ func _update_enveloping_node() -> void:
 	
 	_set_shader_parameter_recursive(
 		_enveloping_node.material_override,
+		"current_frame",
+		# from https://blog.demofox.org/2022/01/01/interleaved-gradient-noise-a-different-kind-of-low-discrepancy-sequence/ 
+		# (section: Derivation Of IGN And Extensions) for animation of the noise.
+		Engine.get_frames_drawn() % 64
+	)
+	
+	_set_shader_parameter_recursive(
+		_enveloping_node.material_override,
 		"rolling_shutter_amount", 
 		rolling_shutter_amount
 	)
@@ -532,6 +575,9 @@ func _update_enveloping_node() -> void:
 	var difference_quat: Quaternion = Quaternion(target_transform.basis.get_rotation_quaternion() \
 	* _past_global_transform.basis.get_rotation_quaternion().inverse())
 	
+	if difference_quat.get_angle() > PI:
+		difference_quat = Quaternion(difference_quat.get_axis().normalized(), -(TAU - difference_quat.get_angle()))
+	
 	var normalized_target_rotation_axis: Vector3 = target_rotation_axis.normalized()
 	
 	if use_free_rotation_axis:
@@ -545,7 +591,7 @@ func _update_enveloping_node() -> void:
 	_set_shader_parameter_recursive(
 		_enveloping_node.material_override,
 		"local_rotation_axis",
-		 normalized_target_rotation_axis
+		 _rotation_vector_cache if use_free_rotation_axis else normalized_target_rotation_axis
 	)
 	
 	var centered_angle: float = difference_quat.get_angle() - PI
@@ -572,8 +618,6 @@ func _update_enveloping_node() -> void:
 	)
 	
 	var abs_rotation_speed: float = abs(_rotation_speed_cache)
-	
-	
 	
 	if abs_rotation_speed > activation_speed_threshold_upper:
 		_target_set_layers_recursive(_layer_mask)
@@ -607,12 +651,21 @@ func _update_enveloping_node() -> void:
 	
 	_enveloping_node.global_position = target_transform.origin
 	
-	var alignment_quaternion : Quaternion = \
-	Quaternion(_enveloping_node.global_basis.orthonormalized() \
-	* normalized_target_rotation_axis, _rotation_vector_cache)
-	
-	_enveloping_node.global_basis = \
-	Basis(alignment_quaternion) * _enveloping_node.global_basis;
+	# To prevent artifacts with motion blur post process effects, and with the realization
+	# that use_free_rotation_axis would only work with spheres, we can discard alignment of
+	# the enveloping mesh with the rotation axis, as it can jump around when making tight
+	# changes in rolling direction causing overblurring artifacts.
+	if use_free_rotation_axis:
+		_enveloping_node.global_basis = Basis()
+		
+	else:
+		var alignment_quaternion : Quaternion = \
+		Quaternion(_past_enveloping_node_global_basis.orthonormalized() \
+		* normalized_target_rotation_axis, _rotation_vector_cache)
+		
+		_enveloping_node.global_basis = Basis(alignment_quaternion) * _past_enveloping_node_global_basis.orthonormalized()
+		
+		_past_enveloping_node_global_basis = _enveloping_node.global_basis
 	
 	_enveloping_node.global_basis.x = \
 	_enveloping_node.global_basis.x.normalized() * target_transform.basis.x.length()
@@ -654,6 +707,46 @@ func _update_depth_texture() -> void:
 func _update_enveloping_mesh() -> void:
 	if _enveloping_node:
 		_enveloping_node.mesh = enveloping_mesh
+
+
+func _update_alpha_hash_transparency() -> void:
+	if !_enveloping_node or !_enveloping_node.material_override:
+		return
+	
+	var shader: Shader = (_enveloping_node.material_override as ShaderMaterial).shader.duplicate()
+	
+	var shader_inc_code: String = (load("res://addons/easy_3d_spin_blur/spin_blur_shader_include.gdshaderinc") as ShaderInclude).code
+	
+	shader.code = shader.code.replace('#include "spin_blur_shader_include.gdshaderinc"', shader_inc_code)
+	
+	if transparency_alpha_hash:
+		shader.code = shader.code.replace("	//ALPHA_HASH_SCALE", "	ALPHA_HASH_SCALE")
+		
+	else:
+		shader.code = shader.code.replace("	ALPHA_HASH_SCALE", "	//ALPHA_HASH_SCALE")
+	
+	shader.changed.emit()
+	
+	(_enveloping_node.material_override as ShaderMaterial).shader = shader
+
+
+func _update_transparency_disabled() -> void:
+	if !_enveloping_node or !_enveloping_node.material_override:
+		return
+	
+	var shader: Shader = (_enveloping_node.material_override as ShaderMaterial).shader.duplicate()
+	
+	var shader_inc_code: String = (load("res://addons/easy_3d_spin_blur/spin_blur_shader_include.gdshaderinc") as ShaderInclude).code
+	
+	shader.code = shader.code.replace('#include "spin_blur_shader_include.gdshaderinc"', shader_inc_code)
+	
+	if transparency_disabled:
+		shader.code = shader.code.replace("	ALPHA ", "	//ALPHA ")
+		
+	else:
+		shader.code = shader.code.replace("	//ALPHA ", "	ALPHA ")
+	
+	(_enveloping_node.material_override as ShaderMaterial).shader = shader
 
 
 func _is_shadow_mesh(node: Node) -> bool:

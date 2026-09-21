@@ -18,6 +18,10 @@ uniform float blur_intensity;
 
 uniform float rolling_shutter_amount = 1.0;
 
+uniform int current_frame = 0;
+
+uniform float alpha_hash_scale = 0.0001;
+
 
 //https://www.shadertoy.com/view/fdtfWM
 vec3 rotate(float angle, vec3 axis, vec3 point) // NOTE: axis must be unit!
@@ -28,11 +32,13 @@ vec3 rotate(float angle, vec3 axis, vec3 point) // NOTE: axis must be unit!
 }
 
 
-// from https://www.shadertoy.com/view/ftKfzc
+// from https://www.iryoku.com/next-generation-post-processing-in-call-of-duty-advanced-warfare/
+// and https://blog.demofox.org/2022/01/01/interleaved-gradient-noise-a-different-kind-of-low-discrepancy-sequence/
+// (section: Derivation Of IGN And Extensions) for animation of the noise.
 float interleaved_gradient_noise(vec2 uv, int FrameId){
-	uv += float(FrameId)  * (vec2(47, 17) * 0.695);
+	uv += float(FrameId) * 5.588238;
 	
-	 vec3 magic = vec3( 0.06711056, 0.00583715, 52.9829189 );
+	 vec3 magic = vec3(0.06711056, 0.00583715, 52.9829189);
 	
 	return fract(magic.z * fract(dot(uv, magic.xy)));
 }
@@ -42,7 +48,7 @@ void fragment() {
 	vec3 view_rotation_axis = normalize(mat3(VIEW_MATRIX) * mat3(MODEL_MATRIX) * local_rotation_axis);
 	
 	// get noise sample to smooth out banding, value between 0 and 1.
-	float j = interleaved_gradient_noise(SCREEN_UV * vec2(VIEWPORT_SIZE), int(TIME * 247.0) % 10);
+	float j = interleaved_gradient_noise(SCREEN_UV * vec2(VIEWPORT_SIZE), current_frame);
 	
 	// position of the fragment relatively to node origin in view space
 	vec3 node_relative_position = VERTEX - NODE_POSITION_VIEW;
@@ -67,6 +73,10 @@ void fragment() {
 	
 	// total color
 	vec4 sum = weight * texture(screen_texture, SCREEN_UV);
+	
+	float depth = texture(depth_texture, SCREEN_UV).x;
+	
+	float closest_depth = depth;
 	
 	for(int i = 0; i < sample_count; i++)
 	{
@@ -114,6 +124,11 @@ void fragment() {
 			continue;
 		}
 		
+		vec4 current_unrotated_ndc = PROJECTION_MATRIX * vec4(unrotated_position, 1.0);
+		current_unrotated_ndc.xyz /= current_unrotated_ndc.w;
+		
+		closest_depth = max(closest_depth, current_unrotated_ndc.z);
+		
 		weight += 1.;
 		alpha_weight += 1.0;
 		sum += texture(screen_texture, current_uv);
@@ -122,6 +137,18 @@ void fragment() {
 	sum.xyz /= weight;
 	sum.a /= alpha_weight;
 	
-	ALBEDO = sum.xyz;
-	ALPHA = sum.a * fade_in;
+	float pan = abs(mod(TIME / 2.0, 2.0) - 1.0);
+	bool after = true;//SCREEN_UV.x < pan;
+	ALBEDO = after ? sum.xyz : texture(screen_texture, SCREEN_UV).xyz;
+	
+	//ALPHA_HASH_SCALE = alpha_hash_scale;
+	
+	// HACK @sphynx-owner: extract depth from the VERTEX built-in.
+	// Trying to both get and set the DEPTH built-in is broken entirely.
+	vec4 ndc = PROJECTION_MATRIX * vec4(VERTEX, 1.0);
+	ndc.xyz /= ndc.w;
+	
+	DEPTH = min(ndc.z, closest_depth);
+	
+	ALPHA = after ? (sum.a * fade_in) : texture(screen_texture, SCREEN_UV).a;
 }

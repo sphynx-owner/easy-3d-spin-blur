@@ -129,8 +129,6 @@ func _build_texture(width: int, height: int):
 	
 	var old_texture: RID = texture
 	
-	texture = RID()
-	
 	# save the new texture rid
 	texture = new_texture
 	
